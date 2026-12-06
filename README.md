@@ -39,13 +39,25 @@ Both lists start collapsed to a single line.
 
 ## Requirements
 
-Token counts come from the model server itself, so the selected model's server must provide a `POST /tokenize` endpoint at the root of its base URL (for example, llama.cpp's server does). The extension sends:
+Token counts come from the model server itself, so the selected model's server must provide one of two endpoints:
 
-```json
-{ "content": "<file text>", "model": "<model id>" }
-```
+1. **`POST /tokenize`** at the root of the server (for example, llama.cpp's server does). The extension sends:
 
-and expects a response containing a `tokens` array. Its length is the token count. If the endpoint is missing or returns something else, the command stops and shows the error. Each request has a 15 second timeout.
+   ```json
+   { "content": "<file text>", "model": "<model id>" }
+   ```
+
+   and expects a response containing a `tokens` array. Its length is the token count.
+
+2. **`POST {baseUrl}/messages/count_tokens`** (Anthropic-style counting). This is used automatically as a fallback when the server answers the first `/tokenize` request with 404 or 405 — servers like Strata expose this route instead. The extension sends:
+
+   ```json
+   { "model": "<model id>", "messages": [{ "role": "user", "content": "<file text>" }] }
+   ```
+
+   and reads `input_tokens` from the response. The server renders the text through the model's chat template before counting, so counts include a small template overhead and may differ slightly from raw `/tokenize` counts.
+
+If neither endpoint exists or returns something else, the command stops and shows the error. Each request has a 15 second timeout.
 
 ### Authentication
 

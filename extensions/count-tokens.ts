@@ -102,6 +102,17 @@ async function resolveModelAuth(model: ModelLike): Promise<Record<string, string
   return headers;
 }
 
+// Error carrying the HTTP status, so the tokenize fallback can tell "endpoint
+// missing" (404/405) apart from real failures.
+class TokenizeError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
 const IGNORED_DIRS = new Set([
   ".git",
   "node_modules",
@@ -253,6 +264,10 @@ export default function (pi: ExtensionAPI) {
       const selectedModel = model;
 
       const tokenizeUrl = new URL("/tokenize", model.baseUrl).toString();
+      // Anthropic-style counting route under the API base URL (e.g. Strata has
+      // no llama.cpp /tokenize but does have /v1/messages/count_tokens).
+      const anthropicCountUrl =
+        model.baseUrl.replace(/\/+$/, "") + "/messages/count_tokens";
       const authHeaders = await resolveModelAuth(model);
 
       let totalTokens = 0;
@@ -289,22 +304,30 @@ export default function (pi: ExtensionAPI) {
         );
       }
 
-      async function tokenize(content: string): Promise<number> {
-        if (!content.length) return 0;
+      // True once the native /tokenize turned out to be missing and the
+      // Anthropic count route must be used instead.
+      let useAnthropicCount = false;
 
-        const response = await fetch(tokenizeUrl, {
+      function postJson(url: string, body: unknown): Promise<Response> {
+        return fetch(url, {
           method: "POST",
           headers: { "Content-Type": "application/json", ...authHeaders },
-          body: JSON.stringify({
-            content,
-            model: selectedModel.id,
-          }),
+          body: JSON.stringify(body),
           signal: AbortSignal.timeout(15000),
+        });
+      }
+
+      // llama.cpp-style: POST {content, model} -> {tokens: [...]}.
+      async function tokenizeNative(content: string): Promise<number> {
+        const response = await postJson(tokenizeUrl, {
+          content,
+          model: selectedModel.id,
         });
 
         if (!response.ok) {
           const details = await response.text().catch(() => "");
-          throw new Error(
+          throw new TokenizeError(
+            response.status,
             `Tokenization failed: HTTP ${response.status}` +
               (details ? ` — ${details}` : ""),
           );
@@ -317,6 +340,56 @@ export default function (pi: ExtensionAPI) {
         }
 
         return data.tokens.length;
+      }
+
+      // Anthropic-style: POST {model, messages} -> {input_tokens: N}. The
+      // server renders the prompt with the model's chat template and counts
+      // it with its own tokenizer without running inference. Includes a
+      // small template overhead compared to raw text tokenization.
+      async function tokenizeAnthropic(content: string): Promise<number> {
+        const response = await postJson(anthropicCountUrl, {
+          model: selectedModel.id,
+          messages: [{ role: "user", content }],
+        });
+
+        if (!response.ok) {
+          const details = await response.text().catch(() => "");
+          throw new Error(
+            `Token counting failed: HTTP ${response.status}` +
+              (details ? ` — ${details}` : ""),
+          );
+        }
+
+        const data = (await response.json()) as { input_tokens?: unknown };
+
+        if (typeof data.input_tokens !== "number") {
+          throw new Error("Invalid response from count_tokens endpoint.");
+        }
+
+        return data.input_tokens;
+      }
+
+      async function tokenize(content: string): Promise<number> {
+        if (!content.length) return 0;
+
+        if (!useAnthropicCount) {
+          try {
+            return await tokenizeNative(content);
+          } catch (error) {
+            // 404/405 means the server has no /tokenize route at all (e.g.
+            // Strata); switch to the Anthropic count route for the rest of
+            // the run. Anything else is a real failure, so rethrow.
+            if (
+              !(error instanceof TokenizeError) ||
+              (error.status !== 404 && error.status !== 405)
+            ) {
+              throw error;
+            }
+            useAnthropicCount = true;
+          }
+        }
+
+        return tokenizeAnthropic(content);
       }
 
       // First pass: count eligible files and record anything unexpected that gets skipped.
